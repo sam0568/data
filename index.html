@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>IA Teleport - Master Sync</title>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.1/dist/peerjs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <style>
+        :root { --accent: #00f2ff; --bg: #000; }
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--bg); overflow: hidden; font-family: -apple-system, sans-serif; color: white; }
+        
+        canvas { position: absolute; inset: 0; z-index: 1; }
+        #video-preview { position: fixed; bottom: 20px; left: 20px; width: 150px; border-radius: 15px; transform: scaleX(-1); opacity: 0.4; border: 1px solid rgba(255,255,255,0.2); z-index: 5; }
+
+        #ui { position: relative; z-index: 10; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; }
+        
+        #island {
+            position: fixed; top: 30px; padding: 12px 25px; background: rgba(255,255,255,0.05);
+            backdrop-filter: blur(20px); border-radius: 30px; border: 1px solid rgba(255,255,255,0.1);
+            font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 10px;
+        }
+
+        #portal { width: 320px; height: 320px; pointer-events: all; cursor: pointer; position: relative; display: flex; align-items: center; justify-content: center; }
+        
+        #qr-box { background: white; padding: 15px; border-radius: 20px; transition: 0.5s cubic-bezier(0.4, 0, 0.2, 1); }
+        .connected #qr-box { transform: scale(0); opacity: 0; pointer-events: none; position: absolute; }
+
+        #msg { position: absolute; bottom: -60px; text-align: center; width: 100%; font-size: 14px; color: var(--accent); letter-spacing: 1px; text-transform: uppercase; }
+        
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: #ff4b4b; }
+        .dot.active { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    </style>
+</head>
+<body>
+
+    <video id="video-preview"></video>
+    <div id="ui">
+        <div id="island">
+            <div id="status-dot" class="dot"></div>
+            <span id="status-text">Buscando Señal...</span>
+        </div>
+
+        <div id="portal">
+            <div id="qr-box"></div>
+            <div id="msg">Carga un archivo</div>
+            <input type="file" id="file-input" style="display:none">
+        </div>
+    </div>
+
+    <script>
+        let scene, camera, renderer, particles, conn, pendingFile = null, loadedFile = null;
+        let lastGesture = "open";
+
+        // --- 1. MOTOR DE PARTÍCULAS ---
+        function init3D() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            const geo = new THREE.SphereGeometry(10, 50, 50);
+            const count = geo.attributes.position.count;
+            const colors = new Float32Array(count * 3);
+            for(let i=0; i<count; i++) {
+                const y = geo.attributes.position.getY(i);
+                if(y > 0) { colors[i*3]=1; colors[i*3+1]=0.5; colors[i*3+2]=0.2; } // Naranja
+                else { colors[i*3]=1; colors[i*3+1]=1; colors[i*3+2]=1; } // Blanco
+            }
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            particles = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.05, vertexColors: true, transparent: true }));
+            scene.add(particles);
+            camera.position.z = 25;
+            loop();
+        }
+
+        function loop() {
+            requestAnimationFrame(loop);
+            particles.rotation.y += 0.003;
+            renderer.render(scene, camera);
+        }
+
+        // --- 2. IA DE GESTOS ---
+        const hands = new Hands({locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+        hands.setOptions({ maxNumHands: 1, minDetectionConfidence: 0.8 });
+        hands.onResults(res => {
+            if(res.multiHandLandmarks && res.multiHandLandmarks.length > 0) {
+                const pts = res.multiHandLandmarks[0];
+                const dist = Math.sqrt(Math.pow(pts[4].x - pts[8].x, 2) + Math.pow(pts[4].y - pts[8].y, 2));
+                
+                if(dist < 0.05 && lastGesture === "open") { lastGesture = "close"; onHandClose(); }
+                else if(dist > 0.12 && lastGesture === "close") { lastGesture = "open"; onHandOpen(); }
+            }
+        });
+
+        const video = document.getElementById('video-preview');
+        new Camera(video, { onFrame: async () => { await hands.send({image: video}); }, width: 640, height: 480 }).start();
+
+        // --- 3. SINCRONIZACIÓN P2P ---
+        const peer = new Peer();
+        peer.on('open', id => {
+            const url = `${location.origin}${location.pathname}#${id}`;
+            new QRCode(document.getElementById("qr-box"), { text: url, width: 140, height: 140 });
+            document.getElementById('status-text').innerText = "Portal Listo";
+            if(location.hash) connect(location.hash.substring(1));
+        });
+
+        function connect(id) {
+            conn = peer.connect(id, { serialization: 'binary' });
+            setup();
+        }
+
+        peer.on('connection', c => { conn = c; setup(); });
+
+        function setup() {
+            conn.on('open', () => {
+                document.body.classList.add('connected');
+                document.getElementById('status-dot').classList.add('active');
+                document.getElementById('status-text').innerText = "Sincronizado";
+            });
+            conn.on('data', data => {
+                pendingFile = data;
+                document.getElementById('msg').innerText = "¡RECIBIDO! ABRE LA MANO";
+                gsap.to(particles.scale, { x: 1.5, y: 1.5, duration: 0.3 });
+            });
+        }
+
+        // --- 4. ACCIONES FINALES ---
+        const input = document.getElementById('file-input');
+        document.getElementById('portal').onclick = () => input.click();
+        input.onchange = (e) => {
+            loadedFile = e.target.files[0];
+            document.getElementById('msg').innerText = "LISTO: CIERRA LA MANO";
+        };
+
+        async function onHandClose() { // ABSORBER Y ENVIAR
+            if(loadedFile && conn && conn.open) {
+                const buffer = await loadedFile.arrayBuffer();
+                conn.send({ file: buffer, name: loadedFile.name });
+                gsap.to(particles.scale, { x: 0, y: 0, duration: 0.4, onComplete: () => {
+                    gsap.to(particles.scale, { x: 1, y: 1, duration: 0.5 });
+                    document.getElementById('msg').innerText = "TELETRANSPORTADO";
+                    loadedFile = null;
+                }});
+            }
+        }
+
+        function onHandOpen() { // SOLTAR Y DESCARGAR
+            if(pendingFile) {
+                const blob = new Blob([pendingFile.file]);
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = pendingFile.name;
+                a.click();
+                pendingFile = null;
+                document.getElementById('msg').innerText = "MATERIALIZADO";
+                gsap.to(particles.scale, { x: 1, y: 1, duration: 0.5 });
+            }
+        }
+
+        init3D();
+    </script>
+</body>
+</html>
